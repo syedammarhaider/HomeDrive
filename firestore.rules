@@ -1,0 +1,361 @@
+rules_version = '2';
+
+// =====================================================================
+//  HomeDrive Firestore security rules (Spark / free plan, no functions)
+//
+//  Money rules enforced here, so a modified app cannot cheat:
+//   - Worker balance only goes DOWN by an exact fee, in the same batch
+//     as a new bid / new ad + a ledger entry that proves the fee.
+//   - Balance only goes UP when an admin approves a top-up or refund.
+//   - Customers never pay the platform; they stay simple.
+// =====================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function userPath(id) { return /databases/$(database)/documents/users/$(id); }
+    function ledgerPath(id) { return /databases/$(database)/documents/ledger/$(id); }
+    function requestPath(id) { return /databases/$(database)/documents/requests/$(id); }
+    function me() { return get(userPath(uid())).data; }
+    function isAdmin() { return signedIn() && me().role == 'admin'; }
+    // Manager ka fixed email (app ke andar bhi yahi hai). Sirf is email ko admin record banane ki ijazat hai.
+    function managerEmail() { return 'syedammar496539@gmail.com'; }
+    function isClient() { return signedIn() && me().role == 'client'; }
+    function isWorker() { return signedIn() && me().role == 'worker'; }
+    function isVerifiedWorker() { return isWorker() && me().idStatus == 'approved'; }
+    function cfg() { return get(/databases/$(database)/documents/config/app).data; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function lat(v) { return v is number && v >= -90 && v <= 90; }
+    function lng(v) { return v is number && v >= -180 && v <= 180; }
+    function price(v) { return v is int && v >= 50 && v <= 1000000; }
+    // fee = flat + percent of price (floor). Tolerant to int/float division.
+    function feeOk(amount, p, c) {
+      let exact = c.bidFeeFlat + (p * c.bidFeePct) / 100;
+      return amount is int && amount >= 0 && amount <= exact && amount > exact - 1;
+    }
+
+    // ---------- config (fees, company account) ----------
+    match /config/{doc} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- private user records ----------
+    match /users/{u} {
+      function validCreate() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['name', 'email', 'phone', 'role', 'category', 'idStatus',
+                                 'balance', 'freeBidsUsed', 'adsCount', 'lastTx', 'lang', 'createdAt'])
+          && d.keys().hasAll(['name', 'email', 'phone', 'role', 'category', 'idStatus',
+                              'balance', 'freeBidsUsed', 'adsCount', 'lastTx', 'createdAt'])
+          && str(d.name, 2, 60) && str(d.email, 3, 254) && str(d.phone, 0, 20)
+          && d.email.lower() != managerEmail()
+          && d.balance == 0 && d.freeBidsUsed == 0 && d.adsCount == 0 && d.lastTx == ''
+          && d.createdAt is number
+          && ((d.role == 'client' && d.idStatus == 'n/a' && d.category == '')
+            || (d.role == 'worker' && d.idStatus == 'none' && str(d.category, 2, 40)));
+      }
+      // Manager pehli dafa login par apna admin record khud banata hai
+      function managerBootstrap() {
+        let d = request.resource.data;
+        return signedIn() && uid() == u && request.auth.token.email.lower() == managerEmail()
+          && d.email.lower() == managerEmail() && d.role == 'admin'
+          && d.keys().hasOnly(['name', 'email', 'phone', 'role', 'category', 'idStatus',
+                               'balance', 'freeBidsUsed', 'adsCount', 'lastTx', 'lang', 'createdAt'])
+          && d.balance == 0 && d.freeBidsUsed == 0 && d.adsCount == 0;
+      }
+      function profileEdit() {
+        let d = request.resource.data;
+        return changed().hasOnly(['name', 'phone', 'emergency', 'lang', 'location', 'locationAt', 'category', 'places'])
+          && str(d.name, 2, 60) && str(d.phone, 0, 20);
+      }
+      function idSubmit() {
+        let v = get(/databases/$(database)/documents/verifications/$(u)).data;
+        return changed().hasOnly(['idStatus', 'idSubmittedAt'])
+          && resource.data.role == 'worker'
+          && resource.data.idStatus in ['none', 'rejected']
+          && request.resource.data.idStatus == 'pending'
+          && v.pending == true && v.idFront is string && v.idBack is string && v.selfie is string;
+      }
+      function walletDebit() {
+        let nd = request.resource.data;
+        let od = resource.data;
+        let tx = getAfter(ledgerPath(nd.lastTx)).data;
+        return changed().hasOnly(['balance', 'freeBidsUsed', 'adsCount', 'lastTx'])
+          && od.role == 'worker'
+          && nd.lastTx is string && nd.lastTx != od.lastTx
+          && tx.uid == u
+          && tx.type in ['bid', 'ad']
+          && nd.balance == od.balance - tx.amount
+          && nd.balance >= 0
+          && nd.freeBidsUsed == od.freeBidsUsed + ((tx.type == 'bid' && tx.free == true) ? 1 : 0)
+          && nd.adsCount == od.adsCount + (tx.type == 'ad' ? 1 : 0);
+      }
+
+      allow read: if signedIn() && (uid() == u || isAdmin());
+      allow create: if managerBootstrap() || isAdmin() || (signedIn() && uid() == u && validCreate());
+      allow update: if isAdmin() || (signedIn() && uid() == u && (profileEdit() || idSubmit() || walletDebit()));
+      allow delete: if signedIn() && (uid() == u || isAdmin());
+    }
+
+    // ---------- public profiles (no phone / email here) ----------
+    match /profiles/{p} {
+      function validCreate() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['name', 'role', 'category', 'verified', 'online', 'area', 'bio', 'rate',
+                                 'ratingSum', 'ratingCount', 'jobs', 'lat', 'lng', 'createdAt'])
+          && str(d.name, 2, 60) && d.role in ['client', 'worker']
+          && d.verified == false && d.ratingSum == 0 && d.ratingCount == 0 && d.jobs == 0;
+      }
+      function selfEdit() {
+        return changed().hasOnly(['name', 'online', 'area', 'bio', 'rate', 'category', 'lat', 'lng']);
+      }
+      function ratingUpdate() {
+        let nd = request.resource.data;
+        let od = resource.data;
+        let jobAfter = getAfter(requestPath(nd.lastRatedJob)).data;
+        let jobBefore = get(requestPath(nd.lastRatedJob)).data;
+        return changed().hasOnly(['ratingSum', 'ratingCount', 'jobs', 'lastRatedJob'])
+          && jobAfter.clientId == uid() && jobAfter.workerId == p && jobAfter.status == 'done'
+          && !('rating' in jobBefore) && jobAfter.rating is int
+          && nd.ratingSum == od.ratingSum + jobAfter.rating
+          && nd.ratingCount == od.ratingCount + 1
+          && nd.jobs == od.jobs + 1;
+      }
+
+      allow read: if signedIn();
+      allow create: if isAdmin() || (signedIn() && uid() == p && validCreate());
+      allow update: if isAdmin() || (signedIn() && ((uid() == p && selfEdit()) || ratingUpdate()));
+      allow delete: if signedIn() && (uid() == p || isAdmin());
+    }
+
+    // ---------- worker CNIC + selfie (base64, private) ----------
+    match /verifications/{u} {
+      allow read: if signedIn() && (uid() == u || isAdmin());
+      allow create, update: if isAdmin() || (signedIn() && uid() == u
+        && request.resource.data.keys().hasOnly(['name', 'category', 'idFront', 'idBack', 'selfie',
+                                                 'pending', 'updatedAt', 'submittedAt']));
+      allow delete: if signedIn() && (uid() == u || isAdmin());
+    }
+
+    // ---------- wallet ledger ----------
+    match /ledger/{t} {
+      function bidDebit(d, before, c) {
+        let bidPath = /databases/$(database)/documents/requests/$(d.ref)/bids/$(uid());
+        let freeNow = before.freeBidsUsed < c.freeBids;
+        return !exists(bidPath)
+          && getAfter(bidPath).data.price == d.price
+          && d.free == freeNow
+          && (freeNow ? d.amount == 0 : feeOk(d.amount, d.price, c))
+          && before.balance >= d.amount;
+      }
+      function adDebit(d, before, c) {
+        let adPath = /databases/$(database)/documents/ads/$(d.ref);
+        let freeNow = before.adsCount < c.freeAds;
+        return !exists(adPath)
+          && getAfter(adPath).data.uid == uid()
+          && d.free == freeNow
+          && d.amount == (freeNow ? 0 : c.adFee)
+          && before.balance >= d.amount;
+      }
+      function workerDebit() {
+        let d = request.resource.data;
+        let before = get(userPath(uid())).data;
+        let after = getAfter(userPath(uid())).data;
+        let c = cfg();
+        return signedIn() && d.uid == uid()
+          && before.role == 'worker' && before.idStatus == 'approved'
+          && d.keys().hasOnly(['uid', 'type', 'amount', 'free', 'ref', 'price', 'title', 'at'])
+          && after.lastTx == t
+          && d.at is number && d.amount is int && d.free is bool
+          && ((d.type == 'bid' && bidDebit(d, before, c)) || (d.type == 'ad' && adDebit(d, before, c)));
+      }
+
+      allow read: if signedIn() && (resource.data.uid == uid() || isAdmin());
+      allow create: if isAdmin() || workerDebit();
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- top-up requests (worker sends money to company account) ----------
+    match /topups/{id} {
+      allow read: if signedIn() && (resource.data.uid == uid() || isAdmin());
+      allow create: if isWorker()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'amount', 'method', 'tid', 'sender', 'status', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.amount is int
+        && request.resource.data.amount >= 100 && request.resource.data.amount <= 200000
+        && str(request.resource.data.tid, 6, 40)
+        && request.resource.data.method in ['JazzCash', 'Easypaisa', 'Bank Transfer']
+        && request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- refund requests (doc id = ledger id, one per charge) ----------
+    match /refunds/{t} {
+      function charge() { return get(ledgerPath(t)).data; }
+      allow read: if signedIn() && (resource.data.uid == uid() || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'amount', 'reason', 'ref', 'type', 'status', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && charge().uid == uid()
+        && charge().type in ['bid', 'ad']
+        && charge().amount > 0
+        && request.resource.data.amount == charge().amount
+        && request.resource.data.status == 'pending'
+        && str(request.resource.data.reason, 5, 500);
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- worker ads / shop posts ----------
+    match /ads/{a} {
+      function validAd(d) {
+        return str(d.title, 3, 80) && str(d.desc, 0, 600) && price(d.price)
+          && str(d.category, 2, 40) && d.available is bool;
+      }
+      function adPaid() {
+        let tx = getAfter(ledgerPath(getAfter(userPath(uid())).data.lastTx)).data;
+        return tx.type == 'ad' && tx.ref == a && tx.uid == uid();
+      }
+      allow read: if signedIn();
+      allow create: if isAdmin() || (isVerifiedWorker()
+        && request.resource.data.uid == uid()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'category', 'title', 'desc', 'price', 'area',
+                                                 'available', 'lat', 'lng', 'rating', 'createdAt', 'updatedAt'])
+        && validAd(request.resource.data)
+        && adPaid());
+      allow update: if isAdmin() || (signedIn() && resource.data.uid == uid()
+        && changed().hasOnly(['title', 'desc', 'price', 'available', 'area', 'updatedAt', 'lat', 'lng'])
+        && validAd(request.resource.data));
+      allow delete: if isAdmin() || (signedIn() && resource.data.uid == uid());
+    }
+
+    // ---------- jobs ----------
+    match /requests/{r} {
+      function validCreate() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['clientId', 'clientName', 'category', 'sub', 'desc', 'address', 'lat', 'lng',
+                                 'offer', 'status', 'createdAt', 'preferredWorkerId', 'preferredWorkerName', 'photo',
+                                 'whenLabel', 'whenAt', 'urgent'])
+          && d.clientId == uid() && d.status == 'open'
+          && str(d.desc, 3, 1200) && str(d.address, 3, 300) && str(d.category, 2, 40)
+          && price(d.offer) && lat(d.lat) && lng(d.lng)
+          && (!('photo' in d) || d.photo == null || (d.photo is string && d.photo.size() < 400000));
+      }
+      function clientUpdate() {
+        let d = request.resource.data;
+        let o = resource.data;
+        return signedIn() && o.clientId == uid() && (
+          (changed().hasOnly(['offer']) && o.status == 'open' && price(d.offer))
+          || (changed().hasOnly(['status', 'cancelledBy', 'cancelledAt'])
+              && o.status in ['open', 'accepted'] && d.status == 'cancelled' && d.cancelledBy == 'client')
+          || (changed().hasOnly(['status', 'workerId', 'workerName', 'price', 'acceptedAt'])
+              && o.status == 'open' && d.status == 'accepted' && d.workerId is string
+              && get(/databases/$(database)/documents/requests/$(r)/bids/$(d.workerId)).data.price == d.price)
+          || (changed().hasOnly(['rating', 'review', 'ratedAt'])
+              && o.status == 'done' && !('rating' in o)
+              && d.rating is int && d.rating >= 1 && d.rating <= 5)
+        );
+      }
+      function workerUpdate() {
+        let d = request.resource.data;
+        let o = resource.data;
+        return isVerifiedWorker() && o.workerId == uid() && (
+          (changed().hasOnly(['wLat', 'wLng', 'wAcc', 'wAt'])
+              && o.status in ['accepted', 'inprogress'] && lat(d.wLat) && lng(d.wLng))
+          || (changed().hasOnly(['status', 'startedAt']) && o.status == 'accepted' && d.status == 'inprogress')
+          || (changed().hasOnly(['status', 'completedAt']) && o.status == 'inprogress' && d.status == 'done')
+          || (changed().hasOnly(['status', 'cancelledBy', 'cancelledAt'])
+              && o.status == 'accepted' && d.status == 'cancelled' && d.cancelledBy == 'worker')
+        );
+      }
+
+      allow read: if signedIn() && (resource.data.status == 'open'
+        || resource.data.clientId == uid() || resource.data.workerId == uid() || isAdmin());
+      allow create: if isAdmin() || (isClient() && validCreate());
+      allow update: if isAdmin() || clientUpdate() || workerUpdate();
+      allow delete: if isAdmin();
+
+      // ----- worker offers (first offer is charged via ledger) -----
+      match /bids/{w} {
+        function job() { return get(requestPath(r)).data; }
+        function bidPaid() {
+          let tx = getAfter(ledgerPath(getAfter(userPath(uid())).data.lastTx)).data;
+          return tx.type == 'bid' && tx.ref == r && tx.uid == uid();
+        }
+        allow read: if signedIn() && (job().status == 'open' || job().clientId == uid()
+          || job().workerId == uid() || isAdmin());
+        allow create: if isAdmin() || (isVerifiedWorker() && w == uid() && job().status == 'open'
+          && request.resource.data.keys().hasOnly(['workerId', 'name', 'rating', 'price', 'note', 'at'])
+          && request.resource.data.workerId == uid()
+          && price(request.resource.data.price)
+          && bidPaid());
+        allow update: if isVerifiedWorker() && w == uid() && job().status == 'open'
+          && changed().hasOnly(['price', 'note', 'at'])
+          && price(request.resource.data.price);
+        allow delete: if isAdmin() || (signedIn() && w == uid() && job().status == 'open');
+      }
+
+      // ----- chat (only the two parties + admin) -----
+      match /messages/{m} {
+        function job() { return get(requestPath(r)).data; }
+        function party() { return job().clientId == uid() || job().workerId == uid(); }
+        allow read: if signedIn() && (party() || isAdmin());
+        allow create: if signedIn() && (party() || isAdmin())
+          && request.resource.data.keys().hasOnly(['from', 'name', 'text', 'at'])
+          && request.resource.data.from == uid()
+          && str(request.resource.data.text, 1, 2000)
+          && request.resource.data.at is number;
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // ---------- public reviews (doc id = job id, one per finished job) ----------
+    match /reviews/{j} {
+      function jobOf() { return get(requestPath(j)).data; }
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['jobId', 'workerId', 'clientId', 'clientName', 'category',
+                                                 'rating', 'text', 'at'])
+        && request.resource.data.jobId == j
+        && request.resource.data.clientId == uid()
+        && jobOf().clientId == uid() && jobOf().workerId == request.resource.data.workerId
+        && jobOf().status == 'done'
+        && request.resource.data.rating is int && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && str(request.resource.data.text, 0, 600);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- favourite workers (doc id = uid_workerId) ----------
+    match /favorites/{f} {
+      allow read: if signedIn() && (resource.data.uid == uid() || isAdmin());
+      allow create: if isClient() && request.resource.data.uid == uid()
+        && f == uid() + '_' + request.resource.data.workerId
+        && request.resource.data.keys().hasOnly(['uid', 'workerId', 'workerName', 'category', 'at']);
+      allow update: if false;
+      allow delete: if signedIn() && (resource.data.uid == uid() || isAdmin());
+    }
+
+    // ---------- in-app notifications ----------
+    match /notifications/{n} {
+      allow read: if signedIn() && (resource.data.to == uid() || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['to', 'from', 'title', 'body', 'type', 'ref', 'read', 'at'])
+        && request.resource.data.from == uid()
+        && request.resource.data.read == false
+        && str(request.resource.data.title, 1, 120) && str(request.resource.data.body, 0, 400);
+      allow update: if signedIn() && resource.data.to == uid() && changed().hasOnly(['read']);
+      allow delete: if signedIn() && (resource.data.to == uid() || isAdmin());
+    }
+
+    // ---------- SOS ----------
+    match /alerts/{a} {
+      allow create: if signedIn() && request.resource.data.uid == uid();
+      allow read: if signedIn() && (resource.data.uid == uid() || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+  }
+}

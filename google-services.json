@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "1045851386909",
+    "firebase_url": "https://homedrive-50192.firebaseio.com",
+    "project_id": "homedrive-50192",
+    "storage_bucket": "homedrive-50192.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1045851386909:android:3d0dc92d0b7f285f4442f4",
+        "android_client_info": {
+          "package_name": "com.homedrive.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAgGbTQDFkyWgodq0rrbGJ79cTpYeMbwbk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

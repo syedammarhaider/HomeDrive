@@ -1,0 +1,323 @@
+rules_version = '2';
+
+// =====================================================================
+// HomeDrive security rules
+// - Admin = the ONE verified email below (same as ADMIN_EMAIL in src/config.js)
+// - Users can only read/change what they own; money fields only by admin
+// Deploy:  firebase deploy --only firestore
+// =====================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function emailVerified() { return signedIn() && request.auth.token.email_verified == true; }
+    function isAdmin() {
+      return emailVerified() && request.auth.token.email == 'syedammar496539@gmail.com';
+    }
+    function userPath(u) { return /databases/$(database)/documents/users/$(u); }
+    function myUser() { return get(userPath(me())).data; }
+    function hasUser() { return exists(userPath(me())); }
+    function active() { return emailVerified() && hasUser() && myUser().status == 'active'; }
+    function nowMs() { return request.time.toMillis(); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function onlyChanged(keys) { return changed().hasOnly(keys); }
+    function cfg() {
+      return exists(/databases/$(database)/documents/config/app)
+        ? get(/databases/$(database)/documents/config/app).data
+        : {};
+    }
+    function jobPath(j) { return /databases/$(database)/documents/jobs/$(j); }
+
+    // ---------- app settings ----------
+    match /config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------- private user data ----------
+    match /users/{uid} {
+      allow read: if signedIn() && (me() == uid || isAdmin());
+
+      allow create: if signedIn() && me() == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.status == 'active'
+        && request.resource.data.subUntil == 0
+        && request.resource.data.trialGiven == false
+        && request.resource.data.trialOrdersLeft == 0
+        && request.resource.data.trialEndsAt == 0
+        && request.resource.data.customCommissionPct == null
+        && request.resource.data.verification in ['none', 'n/a']
+        && (request.resource.data.role in ['client', 'worker']
+            || (request.resource.data.role == 'admin' && request.auth.token.email == 'syedammar496539@gmail.com'));
+
+      allow update: if isAdmin() || (
+        signedIn() && me() == uid && resource.data.status == 'active' && (
+          // normal profile edits
+          onlyChanged(['name', 'phone', 'lang', 'payoutNumber', 'payoutMethod', 'addresses', 'favorites', 'emergency', 'blocked'])
+          // submit ID for review
+          || (onlyChanged(['verification', 'verifyNote', 'payoutNumber', 'payoutMethod'])
+              && resource.data.verification in ['none', 'rejected']
+              && request.resource.data.verification == 'pending'
+              && request.resource.data.verifyNote == '')
+          // self delete (wipe personal data)
+          || (request.resource.data.status == 'deleted'
+              && onlyChanged(['status', 'statusReason', 'name', 'phone', 'payoutNumber', 'addresses', 'emergency', 'favorites', 'deletedAt']))
+        )
+      );
+      allow delete: if false;
+    }
+
+    // ---------- public profiles ----------
+    match /profiles/{uid} {
+      allow read: if signedIn();
+
+      allow create: if signedIn() && me() == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.role == getAfter(userPath(uid)).data.role
+        && request.resource.data.verified == false
+        && request.resource.data.status == 'active'
+        && request.resource.data.ratingSum == 0
+        && request.resource.data.ratingCount == 0
+        && request.resource.data.jobsDone == 0;
+
+      allow update: if isAdmin()
+        // owner edits
+        || (signedIn() && me() == uid && resource.data.status == 'active' && (
+              onlyChanged(['name', 'nameLower', 'photo', 'cat', 'experience', 'radiusKm', 'online', 'busy', 'bio', 'pushToken', 'lat', 'lng', 'gh4', 'gh5', 'locAt'])
+              || (onlyChanged(['cancels']) && request.resource.data.cancels == resource.data.cancels + 1)
+              || (request.resource.data.status == 'deleted'
+                  && onlyChanged(['status', 'name', 'nameLower', 'photo', 'bio', 'online', 'pushToken', 'lat', 'lng', 'gh4', 'gh5']))
+           ))
+        // on logout the app clears my token / online flag (also allowed when blocked)
+        || (signedIn() && me() == uid && onlyChanged(['online', 'pushToken']) && request.resource.data.online == false)
+        // rating written together with a review document
+        || (active() && me() != uid
+            && onlyChanged(['ratingSum', 'ratingCount', 'lastReviewId'])
+            && request.resource.data.ratingCount == resource.data.ratingCount + 1
+            && !exists(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId))
+            && getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.targetId == uid
+            && getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.raterId == me()
+            && request.resource.data.ratingSum == resource.data.ratingSum
+                 + getAfter(/databases/$(database)/documents/reviews/$(request.resource.data.lastReviewId)).data.stars);
+      allow delete: if false;
+
+      match /gallery/{photoId} {
+        allow read: if signedIn();
+        allow create, delete: if signedIn() && me() == uid;
+        allow update: if false;
+      }
+    }
+
+    // ---------- worker ID documents (owner + admin only) ----------
+    match /verifications/{uid} {
+      allow read: if signedIn() && (me() == uid || isAdmin());
+      allow create, update: if active() && me() == uid && request.resource.data.uid == uid;
+      allow delete: if isAdmin() || (signedIn() && me() == uid);
+    }
+
+    // ---------- jobs ----------
+    match /jobs/{jobId} {
+      function isClient() { return signedIn() && resource.data.clientId == me(); }
+      function isWorker() { return signedIn() && resource.data.workerId == me(); }
+      function newStatus() { return request.resource.data.status; }
+      function oldStatus() { return resource.data.status; }
+
+      allow read: if signedIn() && (
+        resource.data.status == 'open'
+        || resource.data.clientId == me()
+        || resource.data.workerId == me()
+        || isAdmin());
+
+      allow create: if active()
+        && request.resource.data.clientId == me()
+        && request.resource.data.status == 'open'
+        && request.resource.data.workerId == ''
+        && request.resource.data.price == 0
+        && request.resource.data.partsTotal == 0
+        && request.resource.data.pay.status == 'unpaid'
+        && request.resource.data.payout.status == 'none'
+        && request.resource.data.offer is int && request.resource.data.offer >= 50
+        && request.resource.data.offersCount == 0;
+
+      allow update: if isAdmin()
+
+        // ---- client ----
+        || (active() && isClient() && (
+             // raise price / repost while open
+             (oldStatus() == 'open' && newStatus() == 'open' && onlyChanged(['offer', 'expiresAt', 'updatedAt'])
+               && request.resource.data.offer is int && request.resource.data.offer >= 50)
+             // cancel
+             || (oldStatus() in ['open', 'accepted', 'onway'] && newStatus() == 'cancelled' && onlyChanged(['status', 'cancel', 'updatedAt']))
+             // accept a pending offer (price must match the worker's offer)
+             || (oldStatus() == 'open' && newStatus() == 'accepted'
+                 && onlyChanged(['status', 'workerId', 'workerName', 'price', 'acceptedAt', 'updatedAt', 'clientPhone'])
+                 && get(/databases/$(database)/documents/jobs/$(jobId)/offers/$(request.resource.data.workerId)).data.status == 'pending'
+                 && get(/databases/$(database)/documents/jobs/$(jobId)/offers/$(request.resource.data.workerId)).data.price == request.resource.data.price)
+             // approve parts
+             || (oldStatus() in ['accepted', 'onway', 'arrived', 'done'] && onlyChanged(['parts', 'partsTotal', 'updatedAt']))
+             // confirm work done (or auto)
+             || (oldStatus() == 'done' && newStatus() == 'completed' && onlyChanged(['status', 'completedAt', 'completedBy', 'guaranteeUntil', 'updatedAt']))
+             // problem / guarantee claim
+             || (oldStatus() in ['accepted', 'onway', 'arrived', 'done', 'completed'] && newStatus() == 'disputed' && onlyChanged(['status', 'dispute', 'updatedAt']))
+             // payment submitted (payment document is created in the same transaction)
+             || (oldStatus() == 'completed' && onlyChanged(['pay', 'updatedAt'])
+                 && request.resource.data.pay.status == 'submitted'
+                 && resource.data.pay.status in ['unpaid', 'rejected']
+                 && existsAfter(/databases/$(database)/documents/payments/$(request.resource.data.pay.paymentId)))
+             // rating flag
+             || (oldStatus() == 'completed' && onlyChanged(['rated'])
+                 && request.resource.data.rated.client == true && request.resource.data.rated.worker == resource.data.rated.worker)
+           ))
+
+        // ---- accepted worker ----
+        || (active() && isWorker() && (
+             (oldStatus() == 'accepted' && newStatus() == 'onway' && onlyChanged(['status', 'onwayAt', 'updatedAt']))
+             || (oldStatus() == 'onway' && newStatus() == 'arrived' && onlyChanged(['status', 'arrivedAt', 'updatedAt']))
+             || (oldStatus() == 'arrived' && newStatus() == 'done' && onlyChanged(['status', 'doneAt', 'updatedAt']))
+             || (oldStatus() in ['accepted', 'onway', 'arrived'] && onlyChanged(['wLat', 'wLng', 'wAt']))
+             || (oldStatus() in ['accepted', 'onway', 'arrived', 'done'] && onlyChanged(['workerPhone']))
+             || (oldStatus() == 'arrived' && onlyChanged(['parts', 'partsTotal', 'updatedAt']) && request.resource.data.partsTotal == 0)
+             // worker backs out -> job re-opens for other workers
+             || (oldStatus() in ['accepted', 'onway'] && newStatus() == 'open' && request.resource.data.workerId == ''
+                 && request.resource.data.price == 0
+                 && onlyChanged(['status', 'workerId', 'workerName', 'workerPhone', 'price', 'expiresAt', 'updatedAt', 'lastWorkerCancel']))
+             // auto-complete after the client did not answer
+             || (oldStatus() == 'done' && newStatus() == 'completed'
+                 && request.resource.data.completedBy == 'auto'
+                 && onlyChanged(['status', 'completedAt', 'completedBy', 'guaranteeUntil', 'updatedAt'])
+                 && nowMs() >= resource.data.doneAt + cfg().get('autoConfirmHours', 24) * 3600000)
+             || (oldStatus() in ['accepted', 'onway', 'arrived', 'done'] && newStatus() == 'disputed' && onlyChanged(['status', 'dispute', 'updatedAt']))
+             || (oldStatus() == 'completed' && onlyChanged(['rated'])
+                 && request.resource.data.rated.worker == true && request.resource.data.rated.client == resource.data.rated.client)
+           ))
+
+        // ---- any worker: offer counter on an open job ----
+        || (active() && oldStatus() == 'open' && onlyChanged(['offersCount'])
+            && request.resource.data.offersCount == resource.data.offersCount + 1);
+
+      allow delete: if isAdmin();
+
+      // ---- offers: one document per worker ----
+      match /offers/{workerId} {
+        function job() { return get(jobPath(jobId)).data; }
+        function canOffer() {
+          let u = myUser();
+          let c = cfg();
+          let subOnly = c.get('subscriptionOn', true) == true && c.get('commissionOn', true) == false;
+          let free = u.subUntil > nowMs() || u.trialEndsAt > nowMs() || (u.trialKind == 'orders' && u.trialOrdersLeft > 0);
+          return u.role == 'worker' && u.verification == 'approved' && (!subOnly || free);
+        }
+        allow read: if signedIn() && (me() == workerId || job().clientId == me() || isAdmin());
+        allow create, update: if isAdmin()
+          || (active() && me() == workerId && getAfter(jobPath(jobId)).data.status == 'open' && job().clientId != me()
+              && request.resource.data.workerId == me()
+              && ((request.resource.data.status == 'pending' && canOffer()
+                   && request.resource.data.price is int && request.resource.data.price >= 50)
+                  || (resource != null && request.resource.data.status == 'withdrawn' && onlyChanged(['status']))))
+          || (active() && job().clientId == me() && resource != null
+              && onlyChanged(['status']) && request.resource.data.status == 'declined');
+        allow delete: if isAdmin();
+      }
+
+      // ---- chat ----
+      match /messages/{msgId} {
+        function job() { return get(jobPath(jobId)).data; }
+        allow read: if signedIn() && (job().clientId == me() || job().workerId == me() || isAdmin());
+        allow create: if isAdmin()
+          || (active() && request.resource.data.from == me()
+              && (job().clientId == me() || job().workerId == me())
+              && job().status != 'open' && job().status != 'cancelled');
+        allow update, delete: if isAdmin();
+      }
+
+      // ---- photos / voice notes of the job ----
+      match /media/{mediaId} {
+        allow read: if signedIn() && (
+          get(jobPath(jobId)).data.status == 'open'
+          || get(jobPath(jobId)).data.clientId == me()
+          || get(jobPath(jobId)).data.workerId == me()
+          || isAdmin());
+        allow create: if active() && request.resource.data.by == me()
+          && (getAfter(jobPath(jobId)).data.clientId == me() || getAfter(jobPath(jobId)).data.workerId == me());
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // ---------- payments (manual verify) ----------
+    match /payments/{pid} {
+      // reading a missing id is allowed so the app can check "TID already used"
+      allow get: if signedIn() && (resource == null || resource.data.userId == me() || isAdmin());
+      allow list: if signedIn() && (resource.data.userId == me() || isAdmin());
+      allow create: if active()
+        && request.resource.data.userId == me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is int && request.resource.data.amount > 0
+        && (request.resource.data.kind == 'subscription'
+            || (request.resource.data.kind == 'job' && get(jobPath(request.resource.data.jobId)).data.clientId == me()));
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- money ledger (admin only) ----------
+    match /ledger/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    // ---------- reviews ----------
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create: if active()
+        && request.resource.data.raterId == me()
+        && request.resource.data.stars is int && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+        && reviewId == request.resource.data.jobId + '_' + request.resource.data.raterRole
+        && get(jobPath(request.resource.data.jobId)).data.status == 'completed'
+        && ((request.resource.data.raterRole == 'client'
+             && get(jobPath(request.resource.data.jobId)).data.clientId == me()
+             && request.resource.data.targetId == get(jobPath(request.resource.data.jobId)).data.workerId)
+            || (request.resource.data.raterRole == 'worker'
+             && get(jobPath(request.resource.data.jobId)).data.workerId == me()
+             && request.resource.data.targetId == get(jobPath(request.resource.data.jobId)).data.clientId));
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- safety ----------
+    match /sos/{id} {
+      allow create: if signedIn() && request.resource.data.userId == me();
+      allow read, update, delete: if isAdmin();
+    }
+    match /reports/{id} {
+      allow create: if active() && request.resource.data.by == me();
+      allow read, update, delete: if isAdmin();
+    }
+
+    // ---------- support tickets ----------
+    match /tickets/{ticketId} {
+      allow read: if signedIn() && (resource.data.userId == me() || isAdmin());
+      allow create: if active() && request.resource.data.userId == me() && request.resource.data.status == 'open';
+      allow update: if isAdmin()
+        || (signedIn() && resource.data.userId == me() && onlyChanged(['lastAt', 'lastBy', 'status'])
+            && request.resource.data.status == 'open' && request.resource.data.lastBy == 'user');
+      allow delete: if isAdmin();
+
+      match /msgs/{msgId} {
+        function owner() { return get(/databases/$(database)/documents/tickets/$(ticketId)).data.userId; }
+        allow read: if signedIn() && (owner() == me() || isAdmin());
+        allow create: if (isAdmin() && request.resource.data.from == 'admin')
+          || (signedIn() && request.resource.data.from == 'user'
+              && (owner() == me() || getAfter(/databases/$(database)/documents/tickets/$(ticketId)).data.userId == me()));
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // ---------- in-app notification inbox ----------
+    match /inbox/{uid}/items/{itemId} {
+      allow read: if signedIn() && me() == uid;
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['title', 'body', 'data', 'at', 'read'])
+        && request.resource.data.title is string && request.resource.data.title.size() <= 200
+        && request.resource.data.read == false;
+      allow update: if signedIn() && me() == uid && onlyChanged(['read']);
+      allow delete: if signedIn() && me() == uid;
+    }
+  }
+}
